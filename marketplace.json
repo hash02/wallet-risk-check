@@ -1,0 +1,13 @@
+{
+  "name": "wallet-risk-check",
+  "description": "Instant blockchain wallet risk check — RED/YELLOW/GREEN safety rating for any EVM address",
+  "version": "1.0.0",
+  "author": "Bionic Banker",
+  "homepage": "https://bionicbanker.tech",
+  "skills": [
+    {
+      "name": "wallet-risk-check",
+      "path": "."
+    }
+  ]
+}
