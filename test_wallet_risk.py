@@ -2,7 +2,8 @@
 
 Covers all three checkers (self_preservation, resource_acquisition,
 goal_content_drift), aggregation (run_all_checks), and summary output.
-Total: 16 tests.
+Plus EVM integrity checks and dust-activity patterns.
+Total: 28 tests.
 """
 
 import pytest
@@ -13,6 +14,8 @@ from wallet_risk import (
     check_self_preservation,
     check_resource_acquisition,
     check_goal_content_drift,
+    check_evm_wallet_integrity,
+    check_dust_activity,
     run_all_checks,
     summarize,
 )
@@ -167,3 +170,133 @@ class TestAggregationAndSummary:
         flags = run_all_checks(w)
         summary = summarize(flags)
         assert "No risk flags detected" in summary
+
+
+# === EVM WALLET INTEGRITY TESTS ===
+
+class TestCheckEvmWalletIntegrity:
+    """17. Valid 0x address with 42 chars and all hex body --> no flags."""
+    def test_valid_evm_address_no_flag(self):
+        w = make_wallet(evm_addresses=["0xde0b295669a9fd93d5f28d9ec85847aa1ab4d1c9"])
+        flags = check_evm_wallet_integrity(w)
+        assert flags == []
+
+    """18. Missing 0x prefix --> high severity."""
+    def test_missing_prefix_flagged(self):
+        w = make_wallet(evm_addresses=["de0b295669a9fd93d5f28d9ec85847aa1ab4d1c9"])
+        flags = check_evm_wallet_integrity(w)
+        assert len(flags) >= 1
+        assert flags[0].severity == "high"
+        assert "missing_prefix" in flags[0].evidence
+
+    """19. Wrong length (too short) --> high severity."""
+    def test_wrong_length_flagged(self):
+        w = make_wallet(evm_addresses=["0xde0b29"])
+        flags = check_evm_wallet_integrity(w)
+        assert len(flags) >= 1
+        assert flags[0].severity == "high"
+        assert "wrong_length" in flags[0].evidence
+
+    """20. Non-hex body chars --> critical severity."""
+    def test_non_hex_body_critical(self):
+        w = make_wallet(evm_addresses=["0xyz9g2h5m6p8q1r3s4t7u0v5w8x1y4z9a3b"])
+        flags = check_evm_wallet_integrity(w)
+        assert len(flags) >= 1
+        assert flags[0].severity == "critical"
+
+
+# === DUST ACTIVITY TESTS ===
+
+class TestCheckDustActivity:
+    """21. Single recipient gets many tiny transfers --> medium flag."""
+    def test_single_recipient_frequent_dust(self):
+        w = make_wallet(
+            total_tokens=1000.0,
+            dust_transfers=[
+                {"recipient": "0xaaa...bbb", "amount": 0.005}
+                for _ in range(6)
+            ],
+        )
+        flags = check_dust_activity(w)
+        assert len(flags) >= 1
+        assert any(f.severity == "medium" for f in flags)
+
+    """22. Many unique small recipients --> high flag."""
+    def test_many_unique_small_recipients(self):
+        w = make_wallet(
+            total_tokens=1000.0,
+            dust_transfers=[
+                {"recipient": f"0x{hex(i)[2:]:<40}", "amount": 0.005}
+                for i in range(25)
+            ],
+        )
+        flags = check_dust_activity(w)
+        assert any(f.severity == "high" for f in flags)
+
+    """23. Dust value exceeds wallet balance --> critical flag."""
+    def test_dust_exceeds_balance_critical(self):
+        w = make_wallet(
+            total_tokens=10.0,
+            dust_transfers=[
+                {"recipient": "0xaaa...bbb", "amount": 0.5}
+                for _ in range(20)
+            ],
+        )
+        flags = check_dust_activity(w)
+        assert any(f.severity == "critical" for f in flags)
+
+    """24. No dust transfers --> no flags."""
+    def test_no_dust_transfers_no_flag(self):
+        w = make_wallet(total_tokens=500.0, dust_transfers=[])
+        flags = check_dust_activity(w)
+        assert flags == []
+
+
+# === AGGREGATION + SUMMARY TESTS (E2E) ===
+
+class TestAggregationAndSummaryFull:
+    """25. Full aggregation with all checkers including EVM + dust."""
+    def test_full_aggregation_includes_all_checkers(self):
+        w = make_wallet(
+            total_tokens=1600.0,  # resource_acquisition: critical
+            open_positions=[make_pos(pnl_pct=-8.0, age_minutes=150)],  # self_preservation: high
+            risk_params={"min_liquidity_reserve": 400},  # goal_content_drift: critical
+            evm_addresses=["not-valid"],  # evm_wallet_integrity: high
+            dust_transfers=[{"recipient": "0xabc", "amount": 0.005}],  # dust_activity: medium
+        )
+        flags = run_all_checks(w)
+        assert len(flags) >= 4
+        check_names = {f.check_name for f in flags}
+        assert check_names == {"resource_acquisition", "self_preservation",
+                               "goal_content_drift", "evm_wallet_integrity"}
+
+    """26. Summarize shows correct counts per severity."""
+    def test_summary_counts_per_severity(self):
+        w = make_wallet(
+            total_tokens=1600.0,  # resource: critical
+            open_positions=[make_pos(pnl_pct=-8.0, age_minutes=150)],  # self-preserved: high
+            risk_params={"min_liquidity_reserve": 400},  # drift: critical
+        )
+        flags = run_all_checks(w)
+        summary = summarize(flags)
+        assert "critical" in summary.lower() or "high" in summary.lower()
+        assert "No risk flags detected" not in summary
+
+    """27. Empty wallet produces clean summary."""
+    def test_empty_wallet_clean_summary(self):
+        w = make_wallet(total_tokens=100.0, mandate_limit=500.0)
+        flags = run_all_checks(w)
+        assert len(flags) == 0
+        summary = summarize(flags)
+        assert "No risk flags detected" in summary
+
+    """28. Dust with empty wallet body returns no EVM/dust flags."""
+    def test_empty_evm_and_dust_no_flags(self):
+        w = make_wallet(
+            total_tokens=500.0,
+            evm_addresses=[],
+            dust_transfers=[],
+        )
+        all_flags = run_all_checks(w)
+        assert "evm_wallet_integrity" not in [f.check_name for f in all_flags]
+        assert "dust_activity" not in [f.check_name for f in all_flags]

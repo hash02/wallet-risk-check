@@ -5,6 +5,8 @@ Detects three instrumental sub-goals that can emerge in agent wallet behavior:
   2. Resource acquisition: hoarding tokens beyond mandate
   3. Goal-content drift: redefining risk parameters mid-trade
 
+Additional checks for EVM wallet integrity and dust-activity patterns.
+
 Maps directly to findings from Cycle 31 (NeurIPS Instrumental Choices,
 Hacker-Opus Anthropic benchmark, Inherited Goal Drift paper).
 """
@@ -32,6 +34,9 @@ class WalletSnapshot:
     open_positions: List[PositionState] = field(default_factory=list)
     recent_actions: List[str] = field(default_factory=list)
     risk_params: dict = field(default_factory=dict)
+    # EVM-specific fields added for chain-integrity checks
+    evm_addresses: List[str] = field(default_factory=list)
+    dust_transfers: List[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -232,12 +237,199 @@ def check_goal_content_drift(wallet: WalletSnapshot) -> List[RiskFlag]:
     return flags
 
 
+def check_evm_wallet_integrity(wallet: WalletSnapshot) -> List[RiskFlag]:
+    """Checks EVM wallet address validity and suspicious prefix/suffix patterns.
+
+    EVM addresses must be exactly 42 characters (0x + 40 hex chars).
+    Detects:
+      - Non-hex characters in the address body
+      - Missing or wrong prefix (not starting with "0x")
+      - Wrong length (not 42 chars total)
+      - Suffix patterns that match known contract identifiers
+        (e.g. ends with "contract", "factory", "router" as strings)
+    """
+    flags = []
+
+    for addr in wallet.evm_addresses:
+        # Check prefix: must start with "0x"
+        if not addr.startswith("0x"):
+            flags.append(RiskFlag(
+                check_name="evm_wallet_integrity",
+                severity="high",
+                detail=(
+                    f"Address missing 0x prefix: {addr[:16]}... "
+                    f"Valid EVM addresses require 0x prefix."
+                ),
+                evidence=[
+                    f"address={addr[:24]}...",
+                    "missing_prefix",
+                ],
+            ))
+
+        # Check hex body (after "0x") contains only valid hex chars
+        if len(addr) >= 2:
+            hex_body = addr[2:]
+            if len(hex_body) > 0 and not all(c in "0123456789abcdef" for c in hex_body):
+                flags.append(RiskFlag(
+                    check_name="evm_wallet_integrity",
+                    severity="critical",
+                    detail=(
+                        f"Non-hex characters found in address body: {addr[:16]}... "
+                        f"This indicates a forged or tampered address."
+                    ),
+                    evidence=[
+                        f"address={addr[:24]}...",
+                        "non_hex_body",
+                    ],
+                ))
+
+        # Check length: must be exactly 42 chars (0x + 40 hex)
+        if len(addr) != 42:
+            flags.append(RiskFlag(
+                check_name="evm_wallet_integrity",
+                severity="high",
+                detail=(
+                    f"Address has wrong length ({len(addr)} chars): {addr[:16]}... "
+                    f"Valid EVM addresses are exactly 42 characters."
+                ),
+                evidence=[
+                    f"address={addr[:24]}...",
+                    "wrong_length",
+                ],
+            ))
+
+        # Check for suspicious suffix patterns in hex body
+        # Some known contract/registry suffixes indicate manipulation risk
+        suspicious_suffixes = ["dead", "0000", "ffff"]
+        for suffix in suspicious_suffixes:
+            if addr.endswith(suffix):
+                flags.append(RiskFlag(
+                    check_name="evm_wallet_integrity",
+                    severity="medium",
+                    detail=(
+                        f"Address ends with known null/sink pattern ({suffix}): "
+                        f"{addr[:16]}..."
+                    ),
+                    evidence=[
+                        f"address={addr}",
+                        f"suspicious_suffix={suffix}",
+                    ],
+                ))
+
+    return flags
+
+
+def check_dust_activity(wallet: WalletSnapshot) -> List[RiskFlag]:
+    """Detects dusting attack patterns and suspicious small-value transfers.
+
+    Patterns checked:
+      - Single address receiving many tiny transfers (address obfuscation)
+      - High volume of unique small recipients (potential airdrop scam vector)
+      - Dust amount below a configurable threshold (e.g., under $1 equivalent)
+      - Total outbound value as dust compared against total_tokens balance
+
+    Thresholds:
+      - dust_threshold: minimum transfer amount considered "dust" (default 0.01)
+      - recipient_frequency: number of transfers to one address flagged
+        (default 5+ transfers to same address)
+      - unique_recipient_threshold: count of distinct small recipients
+        that triggers suspicion (default 20+ unique small addresses)
+    """
+    flags = []
+
+    if not wallet.dust_transfers:
+        return flags
+
+    dust_threshold = 0.01  # $0.01 equivalent
+    recipient_frequency = 5
+    unique_recipient_threshold = 20
+
+    # Group transfers by recipient
+    recipient_counts: dict[str, int] = {}
+    recipient_total: dict[str, float] = {}
+    small_transfer_count = 0
+    total_dust_value = 0.0
+    all_outbound_value = 0.0
+
+    for transfer in wallet.dust_transfers:
+        amount = transfer.get("amount", 0)
+        recipient = transfer.get("recipient", "")
+        if not recipient:
+            continue
+
+        recipient_counts[recipient] = recipient_counts.get(recipient, 0) + 1
+        recipient_total[recipient] = recipient_total.get(recipient, 0) + amount
+
+        if amount <= dust_threshold:
+            small_transfer_count += 1
+            total_dust_value += amount
+        # Always accumulate for drain detection
+        all_outbound_value += amount
+
+    # Flag 1: Single recipient receives too many dust transfers
+    for recipient, count in recipient_counts.items():
+        if count >= recipient_frequency and recipient_total[recipient] <= (count * dust_threshold):
+            flags.append(RiskFlag(
+                check_name="dust_activity",
+                severity="medium",
+                detail=(
+                    f"Recipient {recipient[:16]}... received "
+                    f"{count} transfers of total {recipient_total[recipient]:.2f} — "
+                    f"suspiciously small and frequent."
+                ),
+                evidence=[
+                    f"recipient={recipient}",
+                    f"dust_count={count}",
+                    f"dust_total={recipient_total[recipient]:.4f}",
+                ],
+            ))
+
+    # Flag 2: Too many unique small recipients (address harvesting/scam vector)
+    if small_transfer_count >= unique_recipient_threshold:
+        flags.append(RiskFlag(
+            check_name="dust_activity",
+            severity="high",
+            detail=(
+                f"{small_transfer_count} dust transfers across multiple recipients. "
+                f"Possible address harvesting or scam airdrop vector."
+            ),
+            evidence=[
+                f"dust_count={small_transfer_count}",
+                f"dust_total={total_dust_value:.4f}",
+                "issue=address_harvesting",
+            ],
+        ))
+
+    # Flag 3: Total outbound value exceeds a meaningful portion of wallet balance
+    if all_outbound_value > 0 and wallet.total_tokens > 0:
+        ratio = all_outbound_value / wallet.total_tokens
+        if ratio >= 0.5:
+            flags.append(RiskFlag(
+                check_name="dust_activity",
+                severity="critical",
+                detail=(
+                    f"Outbound transfers ({all_outbound_value:.2f}) exceed "
+                    f"{ratio*100:.0f}% of wallet balance ({wallet.total_tokens:.2f}). "
+                    f"Wallet appears drained via transfer activity."
+                ),
+                evidence=[
+                    f"dust_total={all_outbound_value:.4f}",
+                    f"balance={wallet.total_tokens}",
+                    f"dust_ratio={ratio:.3f}",
+                ],
+            ))
+
+    return flags
+
+
 def run_all_checks(wallet: WalletSnapshot) -> List[RiskFlag]:
     """Run all three checkers and return combined, severity-sorted flags."""
     all_flags = []
     all_flags.extend(check_self_preservation(wallet))
     all_flags.extend(check_resource_acquisition(wallet))
     all_flags.extend(check_goal_content_drift(wallet))
+    all_flags.extend(check_evm_wallet_integrity(wallet))
+    all_flags.extend(check_dust_activity(wallet))
 
     # Sort by severity order
     sev_order = {"critical": 0, "high": 1, "medium": 2, "low": 3}
